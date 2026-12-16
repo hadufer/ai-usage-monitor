@@ -194,6 +194,11 @@ pub struct FlyoutGroup {
     /// Why the provider could not be read, in words; `None` when it was.
     pub cause: Option<String>,
     pub columns: Vec<FlyoutColumn>,
+    /// A line under the columns: what it is, and its value.
+    pub note: Option<(String, String)>,
+    /// Weekly use over the last seven days, as (position, use) fractions.
+    /// Empty when there is nothing to draw yet.
+    pub history: Vec<(f64, f64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -209,6 +214,7 @@ pub struct FlyoutModel {
     pub updated: String,
     pub alerts: Vec<Alert>,
     pub groups: Vec<FlyoutGroup>,
+    pub history_label: String,
     pub legend: String,
     pub buttons: [String; 2],
     pub palette: Palette,
@@ -1014,6 +1020,7 @@ const GROUP_GAP: f32 = 20.0;
 const VTAPE_H: f32 = 92.0;
 const VTAPE_W: f32 = 10.0;
 const BUTTON_H: f32 = 26.0;
+const HISTORY_H: f32 = 28.0;
 /// Letter-spacing of the panel's capital legends, as a fraction of the em.
 const TRACK: f32 = 0.08;
 
@@ -1052,13 +1059,56 @@ fn fly_fonts(k: f32) -> FlyFonts {
     }
 }
 
-fn group_width(p: &Painter, group: &FlyoutGroup, col_w: i32, f: &FlyFonts, k: f32) -> i32 {
+fn column_height(k: f32) -> i32 {
+    px(k, 12.0) + px(k, 6.0) + px(k, VTAPE_H) + px(k, 8.0) + px(k, 18.0)
+        + px(k, 5.0) + px(k, 14.0) + px(k, 2.0) + px(k, 13.0)
+}
+
+/// Height of the line under the columns. Reserved for every group as soon as
+/// one has it, so the curves below stay level.
+fn note_height(model: &FlyoutModel, k: f32) -> i32 {
+    if model.groups.iter().any(|group| group.note.is_some()) {
+        px(k, 10.0) + px(k, 14.0)
+    } else {
+        0
+    }
+}
+
+fn history_height(model: &FlyoutModel, k: f32) -> i32 {
+    if model.groups.iter().any(|group| !group.history.is_empty()) {
+        px(k, 12.0) + px(k, 12.0) + px(k, 5.0) + px(k, HISTORY_H)
+    } else {
+        0
+    }
+}
+
+fn group_width(
+    p: &Painter,
+    group: &FlyoutGroup,
+    history_label: &str,
+    col_w: i32,
+    f: &FlyFonts,
+    k: f32,
+) -> i32 {
     let count = group.columns.len().max(1) as i32;
     let name_w = p.measure_tracked(&group.name, Face::Value, f.label, TRACK)
         + group.cause.as_ref().map_or(0, |cause| {
             px(k, 12.0) + p.measure_tracked(cause, Face::Value, f.label, TRACK)
         });
-    (col_w * count + px(k, COL_GAP) * (count - 1)).max(name_w)
+    let note_w = group.note.as_ref().map_or(0, |(label, value)| {
+        p.measure_tracked(label, Face::Value, f.label, TRACK)
+            + px(k, 12.0)
+            + p.measure(value, Face::Text, f.reset)
+    });
+    let history_w = if group.history.is_empty() {
+        0
+    } else {
+        p.measure_tracked(history_label, Face::Value, f.label, TRACK)
+    };
+    (col_w * count + px(k, COL_GAP) * (count - 1))
+        .max(name_w)
+        .max(note_w)
+        .max(history_w)
 }
 
 pub fn flyout_layout(p: &Painter, model: &FlyoutModel, k: f32) -> FlyoutLayout {
@@ -1092,7 +1142,7 @@ pub fn flyout_layout(p: &Painter, model: &FlyoutModel, k: f32) -> FlyoutLayout {
         .groups
         .iter()
         .zip(&col_w)
-        .map(|(group, &width)| group_width(p, group, width, &f, k))
+        .map(|(group, &width)| group_width(p, group, &model.history_label, width, &f, k))
         .collect();
     let groups_w = group_w.iter().sum::<i32>()
         + px(k, GROUP_GAP) * (model.groups.len() as i32 - 1).max(0);
@@ -1133,9 +1183,13 @@ pub fn flyout_layout(p: &Painter, model: &FlyoutModel, k: f32) -> FlyoutLayout {
     } else {
         px(k, 10.0) + px(k, 16.0) + px(k, 18.0) * model.alerts.len() as i32 + px(k, 12.0)
     };
-    let column_h = px(k, 12.0) + px(k, 6.0) + px(k, VTAPE_H) + px(k, 8.0) + px(k, 18.0)
-        + px(k, 5.0) + px(k, 14.0) + px(k, 2.0) + px(k, 13.0);
-    let groups_h = px(k, 12.0) + px(k, 7.0) + hairline(k) + px(k, 10.0) + column_h;
+    let groups_h = px(k, 12.0)
+        + px(k, 7.0)
+        + hairline(k)
+        + px(k, 10.0)
+        + column_height(k)
+        + note_height(model, k)
+        + history_height(model, k);
     let footer_h = px(k, 12.0) + hairline(k) + px(k, 9.0) + px(k, BUTTON_H);
     let height = px(k, FLY_PAD_Y) * 2 + px(k, 16.0) + alerts_h + groups_h + footer_h;
 
@@ -1221,10 +1275,24 @@ pub fn paint_flyout(
         let rule_y = y + label_h + px(k, 7.0);
         p.fill_rect(group_x, rule_y, group_w, line, pal.rule);
 
+        let columns_y = rule_y + line + px(k, 10.0);
         let mut col_x = group_x;
         for column in &group.columns {
-            flyout_column(p, pal, col_x, rule_y + line + px(k, 10.0), col_w, column, k, &f);
+            flyout_column(p, pal, col_x, columns_y, col_w, column, k, &f);
             col_x += col_w + px(k, COL_GAP);
+        }
+
+        let mut below_y = columns_y + column_height(k);
+        if let Some((label, value)) = &group.note {
+            let note_y = below_y + px(k, 10.0);
+            p.text_tracked(group_x, note_y, group_w, px(k, 14.0), label, Face::Value, f.label, pal.dim, Align::Left, TRACK);
+            p.text(group_x, note_y, group_w, px(k, 14.0), value, Face::Text, f.reset, pal.ink, Align::Right);
+        }
+        below_y += note_height(model, k);
+        if !group.history.is_empty() {
+            let label_y = below_y + px(k, 12.0);
+            p.text_tracked(group_x, label_y, group_w, label_h, &model.history_label, Face::Value, f.label, pal.dim, Align::Left, TRACK);
+            flyout_history(p, pal, group_x, label_y + label_h + px(k, 5.0), group_w, &group.history, k);
         }
         group_x += group_w + px(k, GROUP_GAP);
     }
@@ -1278,6 +1346,29 @@ pub fn paint_flyout(
             );
         }
         p.text_tracked(rect.left, rect.top, w, h, &model.buttons[index], Face::Value, f.label, pal.ink, Align::Center, TRACK);
+    }
+}
+
+/// The last seven days as a tape laid on its side: one scale from empty to
+/// full, a cut per day. Neutral, since colour says pace and this says past.
+fn flyout_history(p: &Painter, pal: &Palette, x: i32, y: i32, width: i32, curve: &[(f64, f64)], k: f32) {
+    let line = hairline(k);
+    let height = px(k, HISTORY_H);
+    p.fill_rect(x, y, width, height, pal.track);
+
+    let place = |position: f64| x + (position * width as f64).round() as i32;
+    let ends = curve.iter().skip(1).map(|(position, _)| place(*position)).chain([x + width]);
+    for (&(position, value), end) in curve.iter().zip(ends) {
+        // The last reading is now: it has no width of its own, so it gets one.
+        let start = place(position).min(x + width - line);
+        let filled = filled_width(value, height);
+        p.fill_rect(start, y + height - filled, end - start, filled, pal.box_line);
+        if filled > 0 {
+            p.fill_rect(start, y + height - filled, end - start, line, pal.ink);
+        }
+    }
+    for day in 1..7 {
+        p.fill_rect(place(day as f64 / 7.0), y, line, height, pal.plate);
     }
 }
 
@@ -1538,6 +1629,18 @@ mod tests {
         }
     }
 
+    /// Hourly readings of a week that climbs, resets and starts over at `reset`.
+    fn week(reset: f64, now: f64) -> Vec<(f64, f64)> {
+        (0..=168)
+            .map(|hour| hour as f64 / 168.0)
+            .map(|at| {
+                let used = if at < reset { 0.3 + at } else { now * (at - reset) / (1.0 - reset) };
+                // In steps, as readings come: use does not climb evenly.
+                (at, (used * 14.0).floor() / 14.0)
+            })
+            .collect()
+    }
+
     fn flyout(dark: bool) -> FlyoutModel {
         FlyoutModel {
             title: "USAGE".into(),
@@ -1563,6 +1666,8 @@ mod tests {
                         column("7D", gauge(31.0, Some(Band::OnTrack), Some(0.417)), readout("31", Some(Band::OnTrack), false), "Fri 16:32", "4d02h"),
                         column("FABLE", gauge(18.0, Some(Band::OnTrack), Some(0.417)), readout("18", Some(Band::OnTrack), false), "Fri 16:32", "4d02h"),
                     ],
+                    note: Some(("EXTRA USAGE".into(), "13.59 / 50.00 USD".into())),
+                    history: week(0.55, 0.31),
                 },
                 FlyoutGroup {
                     name: "CODEX".into(),
@@ -1571,6 +1676,8 @@ mod tests {
                         column("5H", gauge(71.0, Some(Band::Over), Some(0.267)), readout("71", Some(Band::Over), true), "18:12", "3h40m"),
                         column("7D", gauge(12.0, Some(Band::OnTrack), Some(0.22)), readout("12", Some(Band::OnTrack), false), "Sat 01:32", "5d11h"),
                     ],
+                    note: None,
+                    history: week(0.78, 0.12),
                 },
                 FlyoutGroup {
                     name: "ANTIGRAVITY".into(),
@@ -1579,8 +1686,11 @@ mod tests {
                         column("5H", Gauge::default(), readout("--", None, false), "", ""),
                         column("7D", Gauge::default(), readout("--", None, false), "", ""),
                     ],
+                    note: None,
+                    history: Vec::new(),
                 },
             ],
+            history_label: "7D \u{00b7} LAST 7 DAYS".into(),
             legend: "Where the clock says you should be".into(),
             buttons: ["REFRESH".into(), "SETTINGS".into()],
             palette: Palette::new(dark, &pace::Settings::default()),

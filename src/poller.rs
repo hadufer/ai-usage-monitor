@@ -4,14 +4,15 @@ use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use std::os::windows::process::CommandExt;
 
 use crate::diagnose;
 use crate::localization::Strings;
-use crate::models::{AppUsageData, ScopedUsage, UsageData, UsageSection};
+use crate::models::{AppUsageData, ExtraUsage, ScopedUsage, UsageData, UsageSection};
 use crate::providers::ProviderId;
 
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
@@ -34,6 +35,8 @@ pub enum PollError {
     AuthRequired,
     NoCredentials,
     TokenExpired,
+    /// The provider answered 429, or did so recently and is being left alone.
+    RateLimited,
     RequestFailed,
 }
 
@@ -61,6 +64,26 @@ struct UsageResponse {
     seven_day: Option<UsageBucket>,
     #[serde(default)]
     limits: Vec<UsageLimit>,
+    /// Read on its own later, so an unexpected shape here cannot cost the limits.
+    spend: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct UsageSpend {
+    #[serde(default)]
+    enabled: bool,
+    used: Option<UsageAmount>,
+    limit: Option<UsageAmount>,
+}
+
+/// An amount in minor units (cents), with how many of them make a unit.
+#[derive(Deserialize)]
+struct UsageAmount {
+    amount_minor: f64,
+    #[serde(default)]
+    exponent: u8,
+    #[serde(default)]
+    currency: String,
 }
 
 #[derive(Deserialize)]
@@ -212,8 +235,10 @@ extern "system" {
     fn CredFree(buffer: *mut c_void);
 }
 
-pub fn poll(active: &[ProviderId]) -> Result<AppUsageData, PollError> {
-    poll_with(active, poll_provider)
+/// `previous` is what the screen shows now, kept for a provider that is rate
+/// limiting us.
+pub fn poll(active: &[ProviderId], previous: &AppUsageData) -> Result<AppUsageData, PollError> {
+    poll_with(active, previous, poll_provider)
 }
 
 fn poll_provider(provider: ProviderId) -> Result<UsageData, PollError> {
@@ -228,6 +253,7 @@ fn poll_provider(provider: ProviderId) -> Result<UsageData, PollError> {
 /// others: the failure is only surfaced when nothing at all came back.
 fn poll_with(
     active: &[ProviderId],
+    previous: &AppUsageData,
     mut poll_one: impl FnMut(ProviderId) -> Result<UsageData, PollError>,
 ) -> Result<AppUsageData, PollError> {
     let mut data = AppUsageData::default();
@@ -236,6 +262,7 @@ fn poll_with(
     for &provider in active {
         match poll_one(provider) {
             Ok(usage) => data.set(provider, usage),
+            Err(PollError::RateLimited) if data.keep(provider, previous) => {}
             Err(error) => {
                 // With a single provider on screen the widget already shows the
                 // failure, so logging it would only be noise.
@@ -649,10 +676,85 @@ fn all_known_credential_sources() -> Vec<CredentialSource> {
     sources
 }
 
+/// The Claude account picked in the menu. Ambient, like the environment variable
+/// it stands in for: every credential read below has to agree on it.
+static CHOSEN_CLAUDE_DIR: Mutex<Option<String>> = Mutex::new(None);
+
+const CLAUDE_CREDENTIALS_FILE: &str = ".credentials.json";
+
+pub fn chosen_claude_dir() -> Option<String> {
+    CHOSEN_CLAUDE_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub fn choose_claude_dir(dir: Option<String>) {
+    *CHOSEN_CLAUDE_DIR.lock().unwrap_or_else(|e| e.into_inner()) = dir;
+}
+
+/// A configuration folder somebody asked for, from the menu or through
+/// `CLAUDE_CONFIG_DIR`, rather than the default one.
+pub fn explicit_claude_dir() -> Option<PathBuf> {
+    chosen_claude_dir().map(PathBuf::from).or_else(env_claude_dir)
+}
+
+fn env_claude_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Where Claude Code itself would look, whatever the menu says.
+fn default_claude_dir() -> Option<PathBuf> {
+    env_claude_dir().or_else(|| Some(dirs::home_dir()?.join(".claude")))
+}
+
+fn claude_dir() -> Option<PathBuf> {
+    explicit_claude_dir().or_else(default_claude_dir)
+}
+
+/// Going back to the default account drops the choice instead of naming it, so
+/// it keeps its WSL fallback and its history.
+pub fn follow_claude_account(dir: &Path) {
+    let chosen = (Some(dir) != default_claude_dir().as_deref())
+        .then(|| dir.to_string_lossy().into_owned());
+    choose_claude_dir(chosen);
+}
+
+/// Every Claude sign-in on this machine, with whether it is the one followed:
+/// the `.claude*` folders of the profile, which is how separate accounts are
+/// kept by convention, and whichever folder is in use.
+pub fn claude_accounts() -> Vec<(PathBuf, bool)> {
+    let current = claude_dir();
+    let mut dirs: Vec<PathBuf> = dirs::home_dir()
+        .and_then(|home| std::fs::read_dir(home).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(".claude"))
+        })
+        .map(|entry| entry.path())
+        .filter(|dir| dir.join(CLAUDE_CREDENTIALS_FILE).is_file())
+        .chain(current.clone())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs.into_iter()
+        .map(|dir| {
+            let followed = Some(&dir) == current.as_ref();
+            (dir, followed)
+        })
+        .collect()
+}
+
 fn windows_credential_source() -> Option<CredentialSource> {
-    let home = dirs::home_dir()?;
     Some(CredentialSource::Windows(
-        home.join(".claude").join(".credentials.json"),
+        claude_dir()?.join(CLAUDE_CREDENTIALS_FILE),
     ))
 }
 
@@ -708,25 +810,10 @@ fn wsl_credential_watch_signature(distro: &str) -> Option<String> {
 }
 
 fn fetch_usage_with_fallback(token: &str) -> Result<UsageData, PollError> {
-    // Try the dedicated usage endpoint first
-    match try_usage_endpoint(token)? {
-        Some(data) => {
-            // If reset timers are missing, fill them in from the Messages API
-            if data.session.resets_at.is_none() || data.weekly.resets_at.is_none() {
-                if let Ok(fallback) = fetch_usage_via_messages(token) {
-                    let mut merged = data;
-                    if merged.session.resets_at.is_none() {
-                        merged.session.resets_at = fallback.session.resets_at;
-                    }
-                    if merged.weekly.resets_at.is_none() {
-                        merged.weekly.resets_at = fallback.weekly.resets_at;
-                    }
-                    return Ok(merged);
-                }
-            }
-            return Ok(data);
-        }
-        None => {}
+    // A missing reset time is not looked up elsewhere: it means the window has not
+    // started, and a model request would start it.
+    if let Some(data) = try_usage_endpoint(token)? {
+        return Ok(data);
     }
 
     // Fall back to Messages API with rate limit headers
@@ -737,7 +824,27 @@ fn fetch_usage_with_fallback(token: &str) -> Result<UsageData, PollError> {
     result
 }
 
+/// Until when the usage endpoint is left alone, and for which token: another
+/// account is not held back by this one.
+static USAGE_COOLDOWN: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+/// The server often answers 429 with `Retry-After: 0`, which is no help; a bad
+/// value must not silence an account for hours either.
+fn rate_limit_delay(retry_after: Option<&str>) -> Duration {
+    let asked = retry_after.and_then(|secs| secs.trim().parse().ok());
+    Duration::from_secs(asked.unwrap_or(0).clamp(60, 15 * 60))
+}
+
 fn try_usage_endpoint(token: &str) -> Result<Option<UsageData>, PollError> {
+    let cooling_down = USAGE_COOLDOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|(limited, until)| limited == token && Instant::now() < *until);
+    if cooling_down {
+        return Err(PollError::RateLimited);
+    }
+
     let agent = build_agent()?;
 
     let resp = match agent
@@ -752,6 +859,18 @@ fn try_usage_endpoint(token: &str) -> Result<Option<UsageData>, PollError> {
                 "usage endpoint returned auth error status {code}; re-login required"
             ));
             return Err(PollError::AuthRequired);
+        }
+        // Not a reason to ask the Messages API instead: that is a model request,
+        // spent from the very quota being measured.
+        Err(ureq::Error::Status(429, resp)) => {
+            let delay = rate_limit_delay(resp.header("retry-after"));
+            diagnose::log(format!(
+                "usage endpoint is rate limiting; next try in {}s",
+                delay.as_secs()
+            ));
+            *USAGE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((token.to_string(), Instant::now() + delay));
+            return Err(PollError::RateLimited);
         }
         Err(_) => return Ok(None),
     };
@@ -768,21 +887,49 @@ fn try_usage_endpoint(token: &str) -> Result<Option<UsageData>, PollError> {
         Ok(response) => response,
         Err(_) => return Ok(None),
     };
+    Ok(Some(claude_usage_from_response(response)))
+}
+
+fn claude_usage_from_response(response: UsageResponse) -> UsageData {
     let mut data = UsageData::default();
 
     if let Some(bucket) = &response.five_hour {
         data.session.percentage = bucket.utilization;
         data.session.resets_at = parse_iso8601(bucket.resets_at.as_deref());
+        data.session.idle = bucket.resets_at.is_none();
     }
 
     if let Some(bucket) = &response.seven_day {
         data.weekly.percentage = bucket.utilization;
         data.weekly.resets_at = parse_iso8601(bucket.resets_at.as_deref());
+        data.weekly.idle = bucket.resets_at.is_none();
     }
 
+    data.session_absent = response.five_hour.is_none()
+        && response.seven_day.is_some()
+        && !response
+            .limits
+            .iter()
+            .any(|limit| limit.kind.as_deref() == Some("session"));
     data.scoped = scoped_weekly(&response.limits);
+    data.extra = response.spend.and_then(extra_usage);
 
-    Ok(Some(data))
+    data
+}
+
+/// Paid use past the plan's limits. Accounts that have it switched off report
+/// it disabled, and show nothing rather than a zero.
+fn extra_usage(spend: serde_json::Value) -> Option<ExtraUsage> {
+    let spend: UsageSpend = serde_json::from_value(spend).ok()?;
+    let used = spend.used.filter(|_| spend.enabled)?;
+    let major = |amount: &UsageAmount| amount.amount_minor / 10f64.powi(amount.exponent.into());
+
+    Some(ExtraUsage {
+        used: major(&used),
+        limit: spend.limit.as_ref().map(major).filter(|limit| *limit > 0.0),
+        decimals: used.exponent.min(4).into(),
+        currency: used.currency,
+    })
 }
 
 /// The per-model weekly limit, which the API only reports inside `limits`
@@ -820,6 +967,7 @@ fn usable_scoped_limit(limit: &UsageLimit) -> Option<ScopedUsage> {
         section: UsageSection {
             percentage: limit.percent?,
             resets_at: parse_iso8601(limit.resets_at.as_deref()),
+            ..Default::default()
         },
     })
 }
@@ -873,6 +1021,13 @@ fn parse_rate_limit_headers(response: &ureq::Response) -> UsageData {
         response,
         "anthropic-ratelimit-unified-5h-reset",
     ));
+
+    data.session_absent = response
+        .header("anthropic-ratelimit-unified-5h-utilization")
+        .is_none()
+        && response
+            .header("anthropic-ratelimit-unified-7d-utilization")
+            .is_some();
 
     data.weekly.percentage =
         get_header_f64(response, "anthropic-ratelimit-unified-7d-utilization") * 100.0;
@@ -1004,6 +1159,8 @@ fn codex_usage_from_response(response: CodexUsageResponse) -> Option<UsageData> 
         }
     }
 
+    data.session_absent = !session_set;
+
     if session_set || weekly_set {
         Some(data)
     } else {
@@ -1065,6 +1222,7 @@ fn codex_section_from_window(window: &CodexRateLimitWindow) -> Option<UsageSecti
     Some(UsageSection {
         percentage,
         resets_at,
+        ..Default::default()
     })
 }
 
@@ -1122,7 +1280,7 @@ fn fetch_antigravity_usage_from_endpoint(
     Ok(UsageData {
         session,
         weekly,
-        scoped: None,
+        ..Default::default()
     })
 }
 
@@ -1261,6 +1419,7 @@ fn antigravity_section_from_quota(quota: AntigravityQuotaInfo) -> Option<UsageSe
     Some(UsageSection {
         percentage: (1.0 - remaining) * 100.0,
         resets_at: parse_iso8601(quota.reset_time.as_deref()),
+        ..Default::default()
     })
 }
 
@@ -1271,6 +1430,7 @@ fn antigravity_section_from_summary_bucket(
     Some(UsageSection {
         percentage: (1.0 - remaining) * 100.0,
         resets_at: parse_iso8601(bucket.reset_time.as_deref()),
+        ..Default::default()
     })
 }
 
@@ -1294,7 +1454,10 @@ fn antigravity_usage_from_summary(response: AntigravityQuotaSummaryResponse) -> 
 }
 
 fn antigravity_usage_from_summary_group(group: AntigravityQuotaSummaryGroup) -> Option<UsageData> {
-    let mut data = UsageData::default();
+    let mut data = UsageData {
+        session_absent: true,
+        ..Default::default()
+    };
     let mut has_quota = false;
 
     for bucket in group.buckets.unwrap_or_default() {
@@ -1305,6 +1468,7 @@ fn antigravity_usage_from_summary_group(group: AntigravityQuotaSummaryGroup) -> 
         match bucket.window.as_deref() {
             Some(window) if window.eq_ignore_ascii_case("5h") => {
                 data.session = section;
+                data.session_absent = false;
                 has_quota = true;
             }
             Some(window) if window.eq_ignore_ascii_case("weekly") => {
@@ -1593,6 +1757,12 @@ fn read_next_credentials_after(source: &CredentialSource) -> Option<Credentials>
 }
 
 fn list_wsl_distros() -> Vec<String> {
+    // A named account is followed or reported missing, never swapped for
+    // whichever one a distro happens to be signed in to.
+    if explicit_claude_dir().is_some() {
+        return Vec::new();
+    }
+
     let output = match run_with_timeout(
         Command::new("wsl.exe")
             .args(["-l", "-q"])
@@ -1891,7 +2061,10 @@ pub fn is_past_reset(data: &UsageData) -> bool {
 }
 
 pub fn app_is_past_reset(data: &AppUsageData) -> bool {
-    data.iter().any(|entry| is_past_reset(&entry.data))
+    // A stale entry stays past its reset until the provider answers again, and
+    // asking faster is what it asked us not to do.
+    data.iter()
+        .any(|entry| !entry.stale && is_past_reset(&entry.data))
 }
 
 #[cfg(test)]
@@ -2080,10 +2253,9 @@ mod tests {
         UsageData {
             session: UsageSection {
                 percentage,
-                resets_at: None,
+                ..Default::default()
             },
-            weekly: UsageSection::default(),
-            scoped: None,
+            ..Default::default()
         }
     }
 
@@ -2178,9 +2350,52 @@ mod tests {
         serde_json::from_str(&body).expect("codex payload should parse")
     }
 
+    fn nothing() -> AppUsageData {
+        AppUsageData::default()
+    }
+
+    #[test]
+    fn a_rate_limited_provider_keeps_its_last_reading() {
+        let both = [ProviderId::ClaudeCode, ProviderId::Codex];
+        let limited = |provider| match provider {
+            ProviderId::ClaudeCode => Err(PollError::RateLimited),
+            _ => Ok(usage_with_session_percent(42.0)),
+        };
+        let mut previous = AppUsageData::default();
+        let mut read = usage_with_session_percent(64.0);
+        // Its reset goes by while the provider is being left alone.
+        read.session.resets_at = Some(UNIX_EPOCH);
+        previous.set(ProviderId::ClaudeCode, read);
+        assert!(app_is_past_reset(&previous));
+        let read_at = previous.read_at();
+
+        let data = poll_with(&both, &previous, limited).expect("both have something to show");
+        assert_eq!(data.get(ProviderId::ClaudeCode).unwrap().session.percentage, 64.0);
+        assert_eq!(data.get(ProviderId::Codex).unwrap().session.percentage, 42.0);
+        assert_eq!(data.read_at(), read_at, "shown at its own age");
+        assert!(!app_is_past_reset(&data), "no five-second polling meanwhile");
+
+        // Kept again on the next poll, and replaced by the first real answer.
+        let data = poll_with(&both, &data, limited).unwrap();
+        assert_eq!(data.read_at(), read_at);
+        let data = poll_with(&both, &data, |_| Ok(usage_with_session_percent(1.0))).unwrap();
+        assert!(data.iter().all(|entry| !entry.stale && entry.data.session.percentage == 1.0));
+
+        // With nothing to keep, it is a failure like any other.
+        let data = poll_with(&both, &nothing(), limited).unwrap();
+        assert!(data.get(ProviderId::ClaudeCode).is_none());
+    }
+
+    #[test]
+    fn a_rate_limit_is_waited_out_within_reason() {
+        for (asked, secs) in [(None, 60), (Some("0"), 60), (Some("120"), 120), (Some("99999"), 900), (Some("soon"), 60)] {
+            assert_eq!(rate_limit_delay(asked).as_secs(), secs, "{asked:?}");
+        }
+    }
+
     #[test]
     fn claude_failure_does_not_block_codex_when_both_are_enabled() {
-        let data = poll_with(&[ProviderId::ClaudeCode, ProviderId::Codex], |provider| {
+        let data = poll_with(&[ProviderId::ClaudeCode, ProviderId::Codex], &nothing(), |provider| {
             match provider {
                 ProviderId::ClaudeCode => Err(PollError::AuthRequired),
                 ProviderId::Codex => Ok(usage_with_session_percent(42.0)),
@@ -2198,7 +2413,7 @@ mod tests {
 
     #[test]
     fn codex_failure_does_not_block_claude_when_both_are_enabled() {
-        let data = poll_with(&[ProviderId::ClaudeCode, ProviderId::Codex], |provider| {
+        let data = poll_with(&[ProviderId::ClaudeCode, ProviderId::Codex], &nothing(), |provider| {
             match provider {
                 ProviderId::ClaudeCode => Ok(usage_with_session_percent(64.0)),
                 ProviderId::Codex => Err(PollError::RequestFailed),
@@ -2216,7 +2431,7 @@ mod tests {
 
     #[test]
     fn returns_first_error_when_no_enabled_provider_succeeds() {
-        let error = poll_with(&crate::providers::PROVIDERS, |provider| match provider {
+        let error = poll_with(&crate::providers::PROVIDERS, &nothing(), |provider| match provider {
             ProviderId::ClaudeCode => Err(PollError::AuthRequired),
             ProviderId::Codex => Err(PollError::RequestFailed),
             ProviderId::Antigravity => Err(PollError::NoCredentials),
@@ -2228,7 +2443,7 @@ mod tests {
 
     #[test]
     fn antigravity_failure_does_not_block_codex_when_both_are_enabled() {
-        let data = poll_with(&[ProviderId::Codex, ProviderId::Antigravity], |provider| {
+        let data = poll_with(&[ProviderId::Codex, ProviderId::Antigravity], &nothing(), |provider| {
             match provider {
                 ProviderId::ClaudeCode => unreachable!("claude code is disabled"),
                 ProviderId::Codex => Ok(usage_with_session_percent(42.0)),
@@ -2255,6 +2470,42 @@ mod tests {
         assert_eq!(usage.weekly.percentage, 63.0);
         assert!(usage.weekly.resets_at.is_some());
         assert!(usage.session.resets_at.is_none());
+        assert!(usage.session_absent);
+    }
+
+    fn claude_usage(body: &str) -> UsageData {
+        claude_usage_from_response(serde_json::from_str(body).expect("the body should parse"))
+    }
+
+    #[test]
+    fn a_plan_without_a_five_hour_window_is_not_an_idle_one() {
+        let weekly = r#""seven_day": {"utilization": 20, "resets_at": "2026-07-31T04:59:59+00:00"}"#;
+        assert!(claude_usage(&format!("{{{weekly}}}")).session_absent);
+        assert!(claude_usage(&format!(r#"{{"five_hour": null, {weekly}}}"#)).session_absent);
+
+        let idle = format!(r#"{{"five_hour": {{"utilization": 0, "resets_at": null}}, {weekly}}}"#);
+        let idle = claude_usage(&idle);
+        assert!(!idle.session_absent);
+        assert!(crate::window::reported(&idle.session), "a real zero, not a missing answer");
+        assert!(!idle.weekly.idle);
+        let moved = format!(r#"{{{weekly}, "limits": [{{"kind": "session", "percent": 3}}]}}"#);
+        assert!(!claude_usage(&moved).session_absent);
+    }
+
+    #[test]
+    fn extra_usage_is_read_in_its_own_currency() {
+        let extra = |spend: &str| claude_usage(&format!(r#"{{"spend": {spend}}}"#)).extra;
+        let used = r#""used": {"amount_minor": 1359, "currency": "USD", "exponent": 2}"#;
+        let limit = r#""limit": {"amount_minor": 5000, "currency": "USD", "exponent": 2}"#;
+
+        let capped = extra(&format!(r#"{{{used}, {limit}, "percent": 27, "enabled": true}}"#));
+        assert_eq!(capped.unwrap().text(), "13.59 / 50.00 USD");
+        let uncapped = extra(&format!(r#"{{{used}, "limit": null, "enabled": true}}"#));
+        assert_eq!(uncapped.unwrap().text(), "13.59 USD");
+
+        assert_eq!(extra(&format!(r#"{{{used}, {limit}, "enabled": false}}"#)), None);
+        assert_eq!(extra("null"), None);
+        assert_eq!(extra(r#""a shape nobody has seen""#), None, "and the poll still succeeds");
     }
 
     #[test]

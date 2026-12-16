@@ -34,6 +34,8 @@ A taskbar-resident monitor that answers "am I burning too fast, and when does it
 ## Capabilities and Constraints
 
 - Data per provider: 5-hour session window and 7-day window (percentage + reset time); Claude additionally reports a per-model weekly limit (`weekly_scoped`, label taken from the API, e.g. "Fable"). A window nobody reported shows `--`, never an invented `0%`.
+- A plan can have no 5-hour window (`session_absent`): the 7-day one then leads everywhere. Not the same as a 5-hour window that has not started.
+- Two notifications only, once per window: the limit is about to land, and a used-up limit is back.
 - Failure per provider (no data, expired token) must be said in words or a mark, not in red: red belongs to pace.
 - Height is bounded by the taskbar (widget is 46 logical px today, Windows 11 taskbar is 48); width competes with pinned apps and must stay small.
 - Rendering: GDI + GDI+ into a per-pixel-alpha layered window, composited over the taskbar; fallback non-embedded window path exists.

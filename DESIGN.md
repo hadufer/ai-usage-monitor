@@ -287,6 +287,7 @@ A taskbar button with an instrument behind the glass.
 - **Pointer:** a 1 px Instrument Ink line at the fill's end.
 - **Bug:** a magenta triangle above the tape at the elapsed fraction. It is drawn only when the window was reported.
 - **7-day hairline:** 2 px, 1 px below the tape, track plus band fill. It has no ticks and no bug, and carries the same ink pointer at its fill end.
+- **No 5-hour window:** the week takes the main tape and the readout, with no hairline under it.
 - **Unreported window:** a hollow tape (track and ticks only, no fill, no bug), the readout `--`, and an empty countdown.
 
 ### Boxed readout
@@ -302,6 +303,8 @@ It opens on a click on the widget and closes on Escape, on focus loss, or on a s
 - **Alerts:** a framed list of projections ("LIMIT IN ~33m AT THIS PACE"), each prefixed by the provider and window. The whole line is in the band's text colour. A projection appears only when the limit would land before the reset (`pace::time_to_limit`), computed from the same clamped elapsed time as the pace.
 - **Column:** tracked label, 10×92 px vertical tape filled from the bottom with an ink pointer on top, ticks at left, bug at right, then the boxed readout, the exact reset time in ink, and the detailed countdown in grey.
 - **Failed provider:** the group name is struck through with a 1 px Legend Grey line, and the cause is written in ink at right ("SIGN IN AGAIN" when the sign-in was refused, "NO DATA" otherwise). Its columns show hollow tapes and `--`.
+- **Note:** an optional line under the columns (extra usage), tracked grey label at left, value in ink at right. Its height is reserved for every group as soon as one has it.
+- **History:** the weekly use of the last seven days, 28 px tall and as wide as the group, under a tracked grey label. It is a tape on its side: Unlit Tape ground, Readout Frame fill, ink line on top, one cut in the plate colour per day. It has no band colour, because colour means pace and this is the past. It flips with `show_remaining` like the tapes.
 - **Buttons (Refresh, Settings):** 26 px tall, tracked 11 px capitals in ink, 1 px Readout Frame outline. Hover fills with Lit Glass and changes the outline to Legend Grey. Pressed fills with Unlit Tape. Keyboard focus draws a 1 px ink ring 3 px outside the button, but only after a key has been pressed, as Windows does. Tab and the arrow keys switch between the two buttons, and Enter or Space presses the focused one.
 
 ### Tray badge

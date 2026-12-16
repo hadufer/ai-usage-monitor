@@ -19,6 +19,8 @@ It sits in your taskbar and shows how much of your Claude Code, Codex, and/or An
 - Tapes coloured by **consumption pace** instead of raw percentage, so 40% used with four hours left reads differently from 40% used with twenty minutes left
 - Shows what you have **used**, or what you have **left** if you tick **Settings > Show remaining usage**
 - Click the widget for the **usage panel**: every limit of every provider, its **exact reset time** in your Windows regional format, and a warning when the limit would land before the reset at the current rate
+- A **Windows notification** when a limit is about to land before its reset, and another when a used-up limit comes back
+- The **last seven days** of weekly use as a curve in the panel, and what you spent on **extra usage** if your Claude plan has it on
 - The widget stays on one screen: it does not wander to another monitor when the session is locked or reattached over RDP
 - Optional Codex usage bars alongside Claude Code
 - Optional Antigravity model usage bars for Google's 5-hour and weekly Gemini quota windows
@@ -108,6 +110,10 @@ Use the right-click **Models** menu to choose what the widget displays:
 - **Codex** can be enabled alongside Claude Code or shown by itself
 - **Antigravity** can be enabled alongside the other providers or shown by itself as its own model column
 
+If several Claude Code accounts are signed in on this machine, a **Claude account** menu appears and lets you pick the one to follow. It lists the `.claude*` folders of your user profile that hold a sign-in, which is how accounts are usually kept apart with `CLAUDE_CONFIG_DIR`. If that variable is set for your whole Windows session, the app follows it by default. One account is followed at a time, and the WSL fallback is off while a specific one is chosen.
+
+> **Antigravity: read this before enabling it.** Google offers no public way to read this quota, so the app reuses the sign-in of your Antigravity app, as other monitors do. There are [reports, not confirmed by Google](https://github.com/CodeZeno/Claude-Code-Usage-Monitor/issues/247), that doing so can get an account suspended. It is off by default. Antigravity 2.x also [moved its sign-in and its quota service](https://github.com/CodeZeno/Claude-Code-Usage-Monitor/issues/264), and its server refuses third-party clients there: this app does not try to get around that, so expect no data with 2.x.
+
 When multiple models are shown, each gets its own row, marked with a two-letter code: `CL` for Claude, `CX` for Codex, `AG` for Antigravity. Antigravity prefers Google's Gemini quota summary when available and falls back to model quota data when needed.
 
 <img src=".github/widget-failed.png" width="168" alt="Three rows: Claude at 62%, Codex at 71%, and Antigravity with its code struck through and its value reading -- because it could not be read">&nbsp;&nbsp;<img src=".github/widget-single.png" width="182" alt="Claude shown alone: one row each for the 5h window at 62%, the 7d window at 31% and the per-model Fable limit at 18%">
@@ -118,9 +124,11 @@ Providers are listed in one table (`src/providers.rs`) that decides their order,
 
 A row is only filled in when that provider actually reported that window. OpenAI's windows are told apart by their length rather than by the key they arrived under: the 5-hour and weekly limits are recognised from `limit_window_seconds`, because `primary_window` and `secondary_window` are positional names and the server has been seen delivering the weekly window as `primary_window`. A row nobody reported reads `--` instead of an invented `0%`, for every provider rather than for OpenAI alone.
 
+Some plans have no 5-hour window at all. When a provider answers with a weekly limit and no 5-hour one, the week takes the main tape, the value and the tray badge, and the 5-hour row is dropped.
+
 ### System Tray Icon
 
-The tray icon shows your current 5-hour usage as a percentage badge.
+The tray icon shows your current 5-hour usage as a percentage badge, or the weekly one on a plan without a 5-hour window.
 
 If multiple providers are enabled, the app shows one tray icon per provider. If only one model is enabled, it shows one tray icon.
 
@@ -145,8 +153,23 @@ of a daylight-saving change still reads correctly.
 
 When a window is being spent fast enough that the limit would arrive before the
 reset, the panel says so at the top, with how long is left at the current rate.
+
+Under the tapes, a curve shows the weekly use over the last seven days, with a cut
+per day. The app takes one reading an hour while it runs, so the curve starts empty
+and fills up over the first week. If extra usage is switched on for your Claude
+account, a line above it gives the amount spent and the monthly cap.
+
 Its **Refresh** button polls immediately and **Settings** opens the same menu as a
 right-click. The panel follows the Windows light or dark setting, like the widget.
+
+### Limit Alerts
+
+Windows notifies you, once per window, when the limit would land before the reset
+at the current rate and is less than a fifth of the window away: an hour for the
+5-hour window, about a day and a half for the week. It notifies you again when a
+limit you had used up is available, unless another one still blocks you. Both come
+from the regular polls, so a long update frequency delays them. Turn them off with
+**Settings > Limit alerts**.
 
 ## Which Screen It Lives On
 
@@ -240,6 +263,8 @@ are file-only, because a Windows context menu is a poor place to type a hex code
 | `show_scoped_weekly` | `true` | Show the per-model weekly tape |
 | `detailed_time` | `false` | Show hours *and* minutes (`3h59m`) instead of the nearest hour (`4h`). Widens the widget. Also in the **Settings** menu |
 | `show_remaining` | `false` | Show what is left of each window instead of what was used, in the widget, the panel and the tray. Also in the **Settings** menu |
+| `limit_alerts` | `true` | Notify when a limit is about to land, and when it is back. Also in the **Settings** menu |
+| `claude_config_dir` | absent | Folder of the Claude account to follow. Absent means `CLAUDE_CONFIG_DIR`, then `~/.claude`. Also in the **Claude account** menu |
 | `pace_on_track` | `85` | Below this pace, the tape is green |
 | `pace_at_risk` | `115` | Below this, amber; at or above, red |
 | `pace_min_elapsed_fraction` | `0.1` | Floor on elapsed time, as a fraction of the window |
@@ -368,7 +393,7 @@ or run `unins000.exe` in the install directory. That removes the executable, the
 Start Menu entries and the `PATH` entry.
 
 Two things are deliberately left behind, because they are yours: the settings file
-at `%APPDATA%\AIUsageMonitor\settings.json`, and the `Start with Windows`
+at `%APPDATA%\AIUsageMonitor\settings.json` with the usage history next to it, and the `Start with Windows`
 registry value if you enabled it from the tray menu. Untick that menu item before
 uninstalling if you want it gone, or delete
 `AIUsageMonitor` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
@@ -390,8 +415,9 @@ This project is **open source**, so you can inspect exactly what it does.
 
 What the app reads:
 
-- Your local Claude Code OAuth credentials from `~/.claude/.credentials.json`
-- If needed, the same credentials file inside an installed WSL distro
+- Your local Claude Code OAuth credentials from `~/.claude/.credentials.json`, or from the account folder you picked or set in `CLAUDE_CONFIG_DIR`
+- The names of the `.claude*` folders in your user profile, to list your accounts
+- If needed, the same credentials file inside an installed WSL distro, unless a specific account is chosen
 - If Codex is enabled, your local Codex credentials from `$CODEX_HOME/auth.json` or `~/.codex/auth.json`
 - If Antigravity is enabled, your local Antigravity OAuth token from Windows Credential Manager target `gemini:antigravity`
 
@@ -415,6 +441,8 @@ What the app stores locally:
 - Pace colouring preferences: the two toggles, the thresholds, the elapsed floor and the three band colours
 - Which monitor the widget is pinned to, and whether pinning is on
 - The last per-model label the API reported, so its row is laid out correctly on the next start before the first poll answers
+- The Claude account folder you picked, and whether limit alerts are on
+- One weekly usage reading an hour for the last seven days, in `%APPDATA%\AIUsageMonitor\history.json`
 
 What it does **not** do:
 
@@ -426,7 +454,7 @@ What it does **not** do:
 
 Notes:
 
-- If your Windows Claude Code token is expired, the app renews it the way Claude Code does: one request to Anthropic's OAuth token endpoint, no model request, and the new token is written back to `~/.claude/.credentials.json` unless Claude Code renewed it first. A token found only in WSL is still refreshed by the Claude CLI inside that distro
+- If your Windows Claude Code token is expired, the app renews it the way Claude Code does: one request to Anthropic's OAuth token endpoint, no model request, and the new token is written back to the credentials file it came from unless Claude Code renewed it first. A token found only in WSL is still refreshed by the Claude CLI inside that distro
 - If your Codex token is expired, the app may ask the local Codex CLI to refresh it in the background. The monitor does not write `auth.json` itself; any credential update is handled by the Codex CLI.
 - If your Antigravity token is expired, open Antigravity and sign in again. The monitor does not write Windows Credential Manager entries itself.
 - The app can update itself by downloading the latest release from this repository
@@ -442,7 +470,9 @@ The monitor:
 4. Keeps the widget aligned with the selected taskbar and tray area
 5. Refreshes periodically in the background
 
-If the newer usage endpoint is unavailable, it can fall back to reading the rate-limit headers returned by Claude's Messages API.
+If the newer usage endpoint is unavailable, it can fall back to reading the rate-limit headers returned by Claude's Messages API. That takes a one-token model request, so it is not done when the endpoint merely asks to slow down (status 429): the last reading stays on screen, the endpoint is left alone for at least a minute, and the panel's **Updated** time is that of the oldest reading shown.
+
+A Claude window that has not started yet has no reset time. It is shown as unused, without a countdown, until you next use Claude: asking for one would take a model request, and start the window.
 
 ## Open Source
 

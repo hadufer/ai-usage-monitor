@@ -153,6 +153,7 @@ mod tests {
         UsageSection {
             percentage,
             resets_at: Some(SystemTime::UNIX_EPOCH + remaining),
+            ..Default::default()
         }
     }
 
@@ -203,7 +204,7 @@ mod tests {
         let settings = Settings::default();
         let unknown = UsageSection {
             percentage: 90.0,
-            resets_at: None,
+            ..Default::default()
         };
         assert!(pace(&unknown, SESSION_WINDOW, SystemTime::UNIX_EPOCH, &settings).is_none());
         assert!(elapsed_fraction(&unknown, SESSION_WINDOW, SystemTime::UNIX_EPOCH, &settings).is_none());

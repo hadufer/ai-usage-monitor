@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
 
+mod alerts;
 mod cockpit;
 mod diagnose;
 mod flyout;
+mod history;
 mod localization;
 mod models;
 mod native_interop;

@@ -15,12 +15,16 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
-use windows::Win32::UI::Shell::ExtractIconExW;
+use windows::Win32::UI::Shell::{
+    ExtractIconExW, NIIF_INFO, NIIF_WARNING, NOTIFY_ICON_INFOTIP_FLAGS,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::cockpit;
+use crate::alerts::{self, Alert};
 use crate::diagnose;
 use crate::flyout;
+use crate::history::History;
 use crate::localization::{self, LanguageId, Strings};
 use crate::models::{AppUsageData, UsageData, UsageSection};
 use crate::pace;
@@ -78,10 +82,11 @@ struct AppState {
     pace: pace::Settings,
 
     data: Option<AppUsageData>,
-    /// When `data` last arrived, for the flyout's "updated" line.
-    last_poll_at: Option<SystemTime>,
     /// Tapes emptying after their window rolled over.
     drains: Vec<Drain>,
+    history: History,
+    limit_alerts: bool,
+    alerted: alerts::Memory,
 
     poll_interval_ms: u32,
     retry_count: u32,
@@ -220,6 +225,10 @@ const IDM_SCOPED_WEEKLY_ROW: u16 = 33;
 const IDM_AUTO_INSTALL_UPDATES: u16 = 34;
 const IDM_DETAILED_TIME: u16 = 35;
 const IDM_SHOW_REMAINING: u16 = 36;
+const IDM_LIMIT_ALERTS: u16 = 37;
+/// One id per entry of the Claude account submenu.
+const IDM_CLAUDE_ACCOUNT_FIRST: u16 = 100;
+const IDM_CLAUDE_ACCOUNT_LAST: u16 = 119;
 const IDM_THEME_SYSTEM: u16 = 80;
 const IDM_THEME_DARK: u16 = 81;
 const IDM_THEME_LIGHT: u16 = 82;
@@ -545,7 +554,7 @@ fn lock_state() -> MutexGuard<'static, Option<AppState>> {
 /// Folder and registry name the app used before it was renamed.
 const LEGACY_APP_ID: &str = "ClaudeCodeUsageMonitor";
 
-fn settings_path() -> PathBuf {
+pub(crate) fn settings_path() -> PathBuf {
     let appdata = PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string()));
     let path = appdata.join("AIUsageMonitor").join("settings.json");
     // Copied rather than moved, so a pre-rename build still running keeps its own.
@@ -603,6 +612,11 @@ struct SettingsFile {
     detailed_time: bool,
     #[serde(default)]
     show_remaining: bool,
+    #[serde(default = "default_true")]
+    limit_alerts: bool,
+    /// `None` follows `CLAUDE_CONFIG_DIR`, then `~/.claude`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_config_dir: Option<String>,
     #[serde(default = "default_true")]
     auto_install_updates: bool,
     #[serde(default = "default_update_check_interval_hours")]
@@ -672,6 +686,8 @@ impl Default for SettingsFile {
             pace_colors: true,
             detailed_time: false,
             show_remaining: false,
+            limit_alerts: true,
+            claude_config_dir: None,
             auto_install_updates: true,
             update_check_interval_hours: default_update_check_interval_hours(),
             pace_on_track: default_pace_on_track(),
@@ -823,17 +839,19 @@ fn save_state_settings() {
         settings.show_antigravity = s.show_antigravity;
         settings.show_scoped_weekly = s.show_scoped_weekly;
         settings.pace_colors = s.pace.enabled;
+        settings.limit_alerts = s.limit_alerts;
         settings.auto_install_updates = s.auto_install_updates;
         settings.update_check_interval_hours = s.update_check_interval_hours;
     }
     settings.detailed_time = detailed_time();
     settings.show_remaining = show_remaining();
+    settings.claude_config_dir = poller::chosen_claude_dir();
     save_settings(&settings);
 }
 
 /// One icon per provider on screen, built from the provider table: adding a
 /// provider no longer means adding another hand-written block here. Each is
-/// the widget's 5-hour readout at icon size, with the same hot rule.
+/// the widget's main readout at icon size, with the same hot rule.
 fn tray_icon_data_from_state() -> Vec<tray_icon::TrayIconData> {
     let state = lock_state();
     match state.as_ref() {
@@ -845,14 +863,15 @@ fn tray_icon_data_from_state() -> Vec<tray_icon::TrayIconData> {
                 .active_providers()
                 .into_iter()
                 .map(|provider| {
-                    let session = shown_usage(s, provider)
-                        .map(|usage| &usage.session)
+                    let lane = main_lane(s, provider);
+                    let main = shown_usage(s, provider)
+                        .and_then(|usage| lane_section(usage, lane))
                         .filter(|section| reported(section));
-                    let (readout, pace) = readout_for(s, session, pace::SESSION_WINDOW, now);
+                    let (readout, pace) = readout_for(s, main, lane_window(lane), now);
                     heat.push(heat_of(&readout, pace));
                     tray_icon::TrayIconData {
                         kind: provider.into(),
-                        badge: session.map(|_| cockpit::Badge {
+                        badge: main.map(|_| cockpit::Badge {
                             text: readout.text,
                             band: readout.band,
                             hot: false,
@@ -916,17 +935,15 @@ impl From<ProviderId> for tray_icon::TrayIconKind {
 
 fn tray_tooltip_for(state: &AppState, provider: ProviderId) -> String {
     let name = provider.label(state.language.strings());
-    let session = state.session_text_for(provider);
-    let weekly = state.weekly_text_for(provider);
-
-    if provider == ProviderId::ClaudeCode && scoped_row_visible(state) {
-        format!(
-            "{name} 5h: {session} | 7d: {weekly} | {}: {}",
-            state.scoped_label, state.scoped_text
-        )
-    } else {
-        format!("{name} 5h: {session} | 7d: {weekly}")
-    }
+    let windows: Vec<String> = lanes_for(state, provider)
+        .into_iter()
+        .map(|lane| match lane {
+            LANE_SESSION => format!("5h: {}", state.session_text_for(provider)),
+            LANE_WEEKLY => format!("7d: {}", state.weekly_text_for(provider)),
+            _ => format!("{}: {}", state.scoped_label, state.scoped_text),
+        })
+        .collect();
+    format!("{name} {}", windows.join(" | "))
 }
 
 fn sync_tray_icons(hwnd: HWND) {
@@ -1205,14 +1222,11 @@ fn schedule_auto_update_check(hwnd: HWND) {
 }
 
 /// Formats one row, telling "nothing was reported" apart from "zero used".
-/// The heuristic is the one Antigravity already relied on: a section with
-/// neither a reset time nor any consumption carries no information, so it
-/// reads `--` instead of an invented 0%.
 fn format_section(section: &UsageSection, strings: Strings, detailed: bool) -> String {
-    if section.resets_at.is_none() && section.percentage == 0.0 {
-        "--".to_string()
-    } else {
+    if reported(section) {
         poller::format_line(section, strings, detailed, show_remaining())
+    } else {
+        "--".to_string()
     }
 }
 
@@ -1272,11 +1286,11 @@ fn refresh_usage_texts(state: &mut AppState) {
 // Every surface (widget, flyout, tray) reads a window through the same three
 // helpers below, so a value cannot be red in one place and neutral in another.
 
-const LANE_SESSION: usize = 0;
-const LANE_WEEKLY: usize = 1;
+pub(crate) const LANE_SESSION: usize = 0;
+pub(crate) const LANE_WEEKLY: usize = 1;
 const LANE_SCOPED: usize = 2;
 
-fn lane_section(usage: &UsageData, lane: usize) -> Option<&UsageSection> {
+pub(crate) fn lane_section(usage: &UsageData, lane: usize) -> Option<&UsageSection> {
     match lane {
         LANE_SESSION => Some(&usage.session),
         LANE_WEEKLY => Some(&usage.weekly),
@@ -1284,7 +1298,7 @@ fn lane_section(usage: &UsageData, lane: usize) -> Option<&UsageSection> {
     }
 }
 
-fn lane_window(lane: usize) -> Duration {
+pub(crate) fn lane_window(lane: usize) -> Duration {
     if lane == LANE_SESSION {
         pace::SESSION_WINDOW
     } else {
@@ -1301,13 +1315,33 @@ fn lane_label(state: &AppState, lane: usize) -> String {
     }
 }
 
-/// The windows a provider shows: the per-model one only for Claude, and only
-/// once the API has named it.
+/// The windows a provider shows: the 5-hour one unless the plan has none, the
+/// per-model one only for Claude, and only once the API has named it.
 fn lanes_for(state: &AppState, provider: ProviderId) -> Vec<usize> {
+    let mut lanes = vec![LANE_WEEKLY];
+    if main_lane(state, provider) == LANE_SESSION {
+        lanes.insert(0, LANE_SESSION);
+    }
     if provider == ProviderId::ClaudeCode && scoped_row_visible(state) {
-        vec![LANE_SESSION, LANE_WEEKLY, LANE_SCOPED]
+        lanes.push(LANE_SCOPED);
+    }
+    lanes
+}
+
+/// The window that speaks for a provider where there is room for one.
+fn main_lane(state: &AppState, provider: ProviderId) -> usize {
+    if shown_usage(state, provider).is_some_and(|usage| usage.session_absent) {
+        LANE_WEEKLY
     } else {
-        vec![LANE_SESSION, LANE_WEEKLY]
+        LANE_SESSION
+    }
+}
+
+/// Whose readings these are: the provider, and for Claude the account followed.
+fn history_account(provider: ProviderId) -> String {
+    match poller::explicit_claude_dir().filter(|_| provider == ProviderId::ClaudeCode) {
+        Some(dir) => format!("{} {}", provider.code(), dir.display()),
+        None => provider.code().to_string(),
     }
 }
 
@@ -1436,7 +1470,8 @@ fn countdown_samples(strings: Strings, detailed: bool, now: SystemTime) -> Vec<S
 }
 
 /// The taskbar plate. Several providers get a row each (5-hour tape, 7-day
-/// hairline); a single one gets a row per window instead.
+/// hairline, or the week alone on a plan without a 5-hour window); a single one
+/// gets a row per window instead.
 fn widget_model(state: &AppState) -> cockpit::WidgetModel {
     let strings = state.language.strings();
     let detailed = detailed_time();
@@ -1474,7 +1509,9 @@ fn widget_model(state: &AppState) -> cockpit::WidgetModel {
         _ => active
             .iter()
             .map(|&provider| {
-                row(provider, LANE_SESSION, provider.code().to_string(), Some(LANE_WEEKLY))
+                let lane = main_lane(state, provider);
+                let sub_lane = (lane == LANE_SESSION).then_some(LANE_WEEKLY);
+                row(provider, lane, provider.code().to_string(), sub_lane)
             })
             .collect(),
     };
@@ -1568,10 +1605,22 @@ pub(crate) fn flyout_model() -> Option<cockpit::FlyoutModel> {
                 strings.no_data.to_uppercase()
             }
         });
+        let weekly = usage
+            .map(|usage| &usage.weekly)
+            .filter(|section| reported(section))
+            .map(|section| section.percentage);
+        let mut history = s.history.curve(&history_account(provider), weekly, now);
+        if show_remaining() {
+            history.iter_mut().for_each(|(_, used)| *used = 1.0 - *used);
+        }
         groups.push(cockpit::FlyoutGroup {
             name,
             cause,
             columns,
+            note: usage
+                .and_then(|usage| usage.extra.as_ref())
+                .map(|extra| (strings.extra_usage.to_uppercase(), extra.text())),
+            history,
         });
     }
 
@@ -1588,12 +1637,16 @@ pub(crate) fn flyout_model() -> Option<cockpit::FlyoutModel> {
     Some(cockpit::FlyoutModel {
         title: strings.usage_title.to_uppercase(),
         updated: s
-            .last_poll_at
+            .data
+            .as_ref()
+            .and_then(AppUsageData::read_at)
             .and_then(native_interop::format_local_time)
             .map(|time| strings.updated_at.replace("{time}", &time).to_uppercase())
             .unwrap_or_default(),
         alerts: alerts.into_iter().map(|(_, alert)| alert).collect(),
         groups,
+        history_label: format!("{} \u{00b7} {}", strings.weekly_window, strings.last_7_days)
+            .to_uppercase(),
         legend: strings.bug_legend.to_string(),
         buttons: [strings.refresh.to_uppercase(), strings.settings.to_uppercase()],
         palette: cockpit::Palette::new(s.is_dark, &s.pace),
@@ -2073,6 +2126,7 @@ pub fn run() {
         // Before the first width is computed below, since it depends on this.
         DETAILED_TIME.store(settings.detailed_time, Ordering::Relaxed);
         SHOW_REMAINING.store(settings.show_remaining, Ordering::Relaxed);
+        poller::choose_claude_dir(settings.claude_config_dir.clone());
         let language_override = settings.language.as_deref().and_then(LanguageId::from_code);
         let language = localization::resolve_language(language_override);
 
@@ -2142,8 +2196,10 @@ pub fn run() {
                 show_scoped_weekly: settings.show_scoped_weekly,
                 pace: pace_settings_from(&settings),
                 data: None,
-                last_poll_at: None,
                 drains: Vec::new(),
+                history: History::load(),
+                limit_alerts: settings.limit_alerts,
+                alerted: alerts::Memory::default(),
                 poll_interval_ms: settings.poll_interval_ms,
                 retry_count: 0,
                 force_notify_auth_error: false,
@@ -2371,21 +2427,28 @@ pub(crate) fn render_layered() {
 }
 
 /// A window worth drawing: it was reported at all. An absent window leaves its
-/// place empty instead of claiming a zero.
-fn reported(section: &UsageSection) -> bool {
-    !(section.resets_at.is_none() && section.percentage == 0.0)
+/// place empty instead of claiming a zero. The heuristic is the one Antigravity
+/// already relied on: neither a reset time nor any consumption is no information,
+/// unless the provider is known to mean it.
+pub(crate) fn reported(section: &UsageSection) -> bool {
+    section.idle || section.resets_at.is_some() || section.percentage != 0.0
 }
 
-/// A window that started over between two polls: its reset moved on by far
-/// more than jitter, and less has been spent since.
+/// A reset time that belongs to a later window. The same one is reported with a
+/// few seconds of jitter from one poll to the next.
+pub(crate) fn moved_on(before: SystemTime, after: SystemTime) -> bool {
+    after > before + Duration::from_secs(30 * 60)
+}
+
+/// A window that started over between two polls: its reset moved on, or is gone
+/// until the next use, and less has been spent since.
 fn rolled_over(before: &UsageSection, after: &UsageSection) -> bool {
-    match (before.resets_at, after.resets_at) {
-        (Some(before_reset), Some(after_reset)) => {
-            after_reset > before_reset + Duration::from_secs(30 * 60)
-                && after.percentage < before.percentage
-        }
+    let restarted = match (before.resets_at, after.resets_at) {
+        (Some(before_reset), Some(after_reset)) => moved_on(before_reset, after_reset),
+        (Some(_), None) => after.idle,
         _ => false,
-    }
+    };
+    restarted && after.percentage < before.percentage
 }
 
 /// Windows' own "Show animations" switch; off means the drain is skipped.
@@ -2401,6 +2464,52 @@ fn animations_enabled() -> bool {
     }
     enabled.as_bool()
 }
+
+type Notice = (tray_icon::TrayIconKind, NOTIFY_ICON_INFOTIP_FLAGS, String, String);
+
+/// What the answer just stored is worth interrupting the user for.
+fn limit_notices(state: &mut AppState) -> Vec<Notice> {
+    if !state.limit_alerts {
+        return Vec::new();
+    }
+    let strings = state.language.strings();
+    let now = SystemTime::now();
+    let mut memory = std::mem::take(&mut state.alerted);
+    let mut notices = Vec::new();
+
+    for provider in state.active_providers() {
+        let Some(usage) = shown_usage(state, provider) else { continue };
+        let lanes = lanes_for(state, provider);
+        for (lane, alert) in memory.update(provider, usage, &lanes, now, &state.pace) {
+            let title = format!("{} {}", provider.label(strings), lane_label(state, lane));
+            let (icon, body) = match alert {
+                Alert::Ahead(to_limit) => {
+                    let at = now + to_limit + Duration::from_secs(1);
+                    let when = poller::format_countdown(Some(at), strings, true);
+                    (NIIF_WARNING, strings.limit_projection.replace("{time}", &when))
+                }
+                Alert::Back => (NIIF_INFO, strings.limit_back.to_string()),
+            };
+            notices.push((provider.into(), icon, title, body));
+        }
+    }
+    state.alerted = memory;
+    notices
+}
+
+/// Adds this hour's reading, and returns the history to write when it changed.
+fn record_history(state: &mut AppState) -> Option<History> {
+    let mut changed = false;
+    for entry in state.data.iter().flat_map(AppUsageData::iter) {
+        if reported(&entry.data.weekly) {
+            let account = history_account(entry.id);
+            changed |=
+                state.history.record(&account, entry.data.weekly.percentage, entry.read_at);
+        }
+    }
+    changed.then(|| state.history.clone())
+}
+
 fn do_poll(send_hwnd: SendHwnd) {
     let hwnd = send_hwnd.to_hwnd();
     let active = {
@@ -2411,9 +2520,24 @@ fn do_poll(send_hwnd: SendHwnd) {
             .unwrap_or_else(|| vec![ProviderId::ClaudeCode])
     };
 
-    match poller::poll(&active) {
+    // Read together, so that a kept reading is always the followed account's.
+    let (account, previous) = {
+        let state = lock_state();
+        let data = state.as_ref().and_then(|s| s.data.clone());
+        (poller::chosen_claude_dir(), data.unwrap_or_default())
+    };
+    let result = poller::poll(&active, &previous);
+    if poller::chosen_claude_dir() != account {
+        // Another account was picked meanwhile, and that started its own poll:
+        // this answer would be shown, and recorded, under the wrong one.
+        return;
+    }
+
+    match result {
         Ok(data) => {
             let mut scoped_label_changed = false;
+            let mut notices = Vec::new();
+            let mut history = None;
             let mut state = lock_state();
             if let Some(s) = state.as_mut() {
                 // Stop fast-poll if reset data is now fresh
@@ -2445,29 +2569,42 @@ fn do_poll(send_hwnd: SendHwnd) {
                 }
 
                 s.data = Some(data);
-                s.last_poll_at = Some(SystemTime::now());
                 s.last_poll_ok = true;
                 let label_before = s.scoped_label.clone();
                 refresh_usage_texts(s);
                 scoped_label_changed = s.scoped_label != label_before;
 
-                // Recovered from errors — restore normal poll interval
-                if s.retry_count > 0 {
-                    s.retry_count = 0;
-                    let interval = s.poll_interval_ms;
-                    unsafe {
-                        SetTimer(hwnd, TIMER_POLL, interval, None);
-                    }
+                // Back to the normal poll interval after errors, or sooner than
+                // that while something on screen is only a kept reading.
+                s.retry_count = 0;
+                let stale = s.data.iter().flat_map(AppUsageData::iter).any(|entry| entry.stale);
+                let interval = if stale {
+                    s.poll_interval_ms.min(POLL_1_MIN)
+                } else {
+                    s.poll_interval_ms
+                };
+                unsafe {
+                    SetTimer(hwnd, TIMER_POLL, interval, None);
                 }
                 s.force_notify_auth_error = false;
                 s.auth_error_paused_polling = false;
                 s.auth_watch_mode = poller::CredentialWatchMode::ActiveSource;
                 s.auth_watch_snapshot.clear();
+
+                // Last: both read the state as the screen now shows it.
+                notices = limit_notices(s);
+                history = record_history(s);
             }
 
             drop(state);
             if scoped_label_changed {
                 save_state_settings();
+            }
+            if let Some(history) = history {
+                history.save();
+            }
+            for (kind, icon, title, body) in notices {
+                tray_icon::notify_balloon(hwnd, kind, icon, &title, &body);
             }
 
             unsafe {
@@ -2492,7 +2629,7 @@ fn do_poll(send_hwnd: SendHwnd) {
                     poller::CredentialWatchMode::AllSources,
                     poller::credential_watch_snapshot(poller::CredentialWatchMode::AllSources),
                 )),
-                poller::PollError::RequestFailed => None,
+                poller::PollError::RateLimited | poller::PollError::RequestFailed => None,
             };
             // Distinguish auth-required errors from transient errors.
             let notify_auth_error = {
@@ -2581,7 +2718,7 @@ fn do_poll(send_hwnd: SendHwnd) {
                     })
                 };
                 if let Some((_strings, kind, title, body)) = balloon {
-                    tray_icon::notify_balloon(hwnd, kind, title, body);
+                    tray_icon::notify_balloon(hwnd, kind, NIIF_WARNING, title, body);
                 }
             }
 
@@ -3380,6 +3517,41 @@ unsafe extern "system" fn wnd_proc(
                     render_layered();
                     sync_tray_icons(hwnd);
                 }
+                IDM_LIMIT_ALERTS => {
+                    {
+                        let mut state = lock_state();
+                        if let Some(s) = state.as_mut() {
+                            s.limit_alerts = !s.limit_alerts;
+                            // What was seen before a pause says nothing about now.
+                            s.alerted = alerts::Memory::default();
+                        }
+                    }
+                    save_state_settings();
+                }
+                IDM_CLAUDE_ACCOUNT_FIRST..=IDM_CLAUDE_ACCOUNT_LAST => {
+                    let picked = poller::claude_accounts()
+                        .into_iter()
+                        .nth((id - IDM_CLAUDE_ACCOUNT_FIRST) as usize);
+                    if let Some((dir, false)) = picked {
+                        {
+                            let mut state = lock_state();
+                            poller::follow_claude_account(&dir);
+                            if let Some(s) = state.as_mut() {
+                                // Nothing on screen or remembered is about this account.
+                                s.data = None;
+                                s.alerted = alerts::Memory::default();
+                                s.mark_texts_pending();
+                            }
+                        }
+                        save_state_settings();
+                        render_layered();
+                        sync_tray_icons(hwnd);
+                        let sh = SendHwnd::from_hwnd(hwnd);
+                        std::thread::spawn(move || {
+                            do_poll(sh);
+                        });
+                    }
+                }
                 IDM_PACE_COLORS | IDM_SCOPED_WEEKLY_ROW => {
                     {
                         let mut state = lock_state();
@@ -3507,6 +3679,13 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+/// The folder's own name, which is what people tell their accounts apart by.
+fn account_label(dir: &std::path::Path) -> String {
+    let name = dir.file_name().unwrap_or(dir.as_os_str());
+    // Doubled, or the menu takes it for a keyboard mnemonic.
+    name.to_string_lossy().replace('&', "&&")
+}
+
 pub(crate) fn show_context_menu(hwnd: HWND) {
     unsafe {
         let (
@@ -3522,6 +3701,7 @@ pub(crate) fn show_context_menu(hwnd: HWND) {
             pace_colors_enabled,
             show_scoped_weekly,
             scoped_label,
+            limit_alerts,
             auto_install_updates,
         ) = {
             let state = lock_state();
@@ -3539,6 +3719,7 @@ pub(crate) fn show_context_menu(hwnd: HWND) {
                     s.pace.enabled,
                     s.show_scoped_weekly,
                     s.scoped_label.clone(),
+                    s.limit_alerts,
                     s.auto_install_updates,
                 ),
                 None => (
@@ -3554,6 +3735,7 @@ pub(crate) fn show_context_menu(hwnd: HWND) {
                     true,
                     true,
                     String::new(),
+                    true,
                     true,
                 ),
             }
@@ -3631,6 +3813,36 @@ pub(crate) fn show_context_menu(hwnd: HWND) {
             PCWSTR::from_raw(models_label.as_ptr()),
         );
 
+        // Only worth a line when there is a choice to make.
+        let accounts = poller::claude_accounts();
+        if accounts.len() > 1 {
+            let accounts_menu = CreatePopupMenu().unwrap();
+            for ((dir, followed), id) in accounts
+                .iter()
+                .zip(IDM_CLAUDE_ACCOUNT_FIRST..=IDM_CLAUDE_ACCOUNT_LAST)
+            {
+                let label = native_interop::wide_str(&account_label(dir));
+                let flags = if *followed {
+                    MF_CHECKED
+                } else {
+                    MENU_ITEM_FLAGS(0)
+                };
+                let _ = AppendMenuW(
+                    accounts_menu,
+                    flags,
+                    id as usize,
+                    PCWSTR::from_raw(label.as_ptr()),
+                );
+            }
+            let accounts_label = native_interop::wide_str(strings.claude_account);
+            let _ = AppendMenuW(
+                menu,
+                MF_POPUP,
+                accounts_menu.0 as usize,
+                PCWSTR::from_raw(accounts_label.as_ptr()),
+            );
+        }
+
         // Settings submenu
         let settings_menu = CreatePopupMenu().unwrap();
 
@@ -3701,6 +3913,19 @@ pub(crate) fn show_context_menu(hwnd: HWND) {
             show_remaining_flags,
             IDM_SHOW_REMAINING as usize,
             PCWSTR::from_raw(show_remaining_str.as_ptr()),
+        );
+
+        let limit_alerts_str = native_interop::wide_str(strings.limit_alerts);
+        let limit_alerts_flags = if limit_alerts {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            settings_menu,
+            limit_alerts_flags,
+            IDM_LIMIT_ALERTS as usize,
+            PCWSTR::from_raw(limit_alerts_str.as_ptr()),
         );
 
         let auto_updates_str = native_interop::wide_str(strings.auto_install_updates);
@@ -3995,10 +4220,15 @@ mod tests {
         let at = |secs: u64, percentage: f64| UsageSection {
             percentage,
             resets_at: Some(UNIX_EPOCH + Duration::from_secs(secs)),
+            ..Default::default()
         };
         assert!(rolled_over(&at(18_000, 80.0), &at(36_000, 2.0)));
         assert!(!rolled_over(&at(18_000, 80.0), &at(18_030, 2.0)), "reset jitter is not a rollover");
         assert!(!rolled_over(&at(18_000, 80.0), &at(36_000, 85.0)));
+
+        let idle = UsageSection { idle: true, ..Default::default() };
+        assert!(rolled_over(&at(18_000, 80.0), &idle), "over, and not started again");
+        assert!(!rolled_over(&at(18_000, 80.0), &UsageSection::default()), "not reported");
     }
 
     fn taskbar(device: &str, left: i32) -> native_interop::TaskbarWindow {
