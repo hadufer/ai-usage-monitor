@@ -14,7 +14,7 @@
 
 use crate::localization::Strings;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProviderId {
     ClaudeCode,
     Codex,

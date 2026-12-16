@@ -1,16 +1,22 @@
-//! Weekly use over the last seven days, one reading an hour, for the curve in
-//! the panel. Kept next to the settings file and never sent anywhere.
+//! What earlier polls read: weekly use over the last seven days, one reading an
+//! hour, for the curve in the panel, and the last answer, for the next start.
+//! Kept next to the settings file and never sent anywhere.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::diagnose;
+use crate::models::AppUsageData;
 
 const HOUR: u64 = 3600;
 const SPAN: u64 = 7 * 24 * HOUR;
+
+const HISTORY_FILE: &str = "history.json";
+const LAST_FILE: &str = "last-usage.json";
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Reading {
@@ -23,8 +29,34 @@ struct Reading {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct History(BTreeMap<String, Vec<Reading>>);
 
-fn path() -> PathBuf {
-    crate::window::settings_path().with_file_name("history.json")
+fn path(file: &str) -> PathBuf {
+    crate::window::settings_path().with_file_name(file)
+}
+
+/// `None` when the file is missing or damaged: there is nothing in either that
+/// the next polls do not bring back.
+fn read<T: DeserializeOwned>(file: &str) -> Option<T> {
+    serde_json::from_str(&std::fs::read_to_string(path(file)).ok()?).ok()
+}
+
+fn write(file: &str, content: &impl Serialize) {
+    let written = serde_json::to_string(content)
+        .map_err(std::io::Error::from)
+        .and_then(|json| std::fs::write(path(file), json));
+    if let Err(error) = written {
+        diagnose::log_error(&format!("unable to write {file}"), error);
+    }
+}
+
+/// The last answer, with the account it is about.
+pub fn save_last(account: &str, data: &AppUsageData) {
+    write(LAST_FILE, &(account, data));
+}
+
+/// Something to show at once, since the first poll can be refused for minutes.
+pub fn load_last(account: &str) -> Option<AppUsageData> {
+    let (about, data): (String, AppUsageData) = read(LAST_FILE)?;
+    data.restored(SystemTime::now()).filter(|_| about == account)
 }
 
 fn unix(time: SystemTime) -> u64 {
@@ -32,22 +64,12 @@ fn unix(time: SystemTime) -> u64 {
 }
 
 impl History {
-    /// A missing or damaged file starts a new curve: there is nothing in it
-    /// that a week of use does not bring back.
     pub fn load() -> Self {
-        std::fs::read_to_string(path())
-            .ok()
-            .and_then(|content| serde_json::from_str(&content).ok())
-            .unwrap_or_default()
+        read(HISTORY_FILE).unwrap_or_default()
     }
 
     pub fn save(&self) {
-        let written = serde_json::to_string(self)
-            .map_err(std::io::Error::from)
-            .and_then(|json| std::fs::write(path(), json));
-        if let Err(error) = written {
-            diagnose::log_error("unable to write the usage history", error);
-        }
+        write(HISTORY_FILE, self);
     }
 
     /// Adds the reading if this hour has none yet, and says whether it did.

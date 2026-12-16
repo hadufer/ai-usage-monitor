@@ -393,7 +393,7 @@ or run `unins000.exe` in the install directory. That removes the executable, the
 Start Menu entries and the `PATH` entry.
 
 Two things are deliberately left behind, because they are yours: the settings file
-at `%APPDATA%\AIUsageMonitor\settings.json` with the usage history next to it, and the `Start with Windows`
+at `%APPDATA%\AIUsageMonitor\settings.json` with the usage history and the last reading next to it, and the `Start with Windows`
 registry value if you enabled it from the tray menu. Untick that menu item before
 uninstalling if you want it gone, or delete
 `AIUsageMonitor` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
@@ -443,6 +443,7 @@ What the app stores locally:
 - The last per-model label the API reported, so its row is laid out correctly on the next start before the first poll answers
 - The Claude account folder you picked, and whether limit alerts are on
 - One weekly usage reading an hour for the last seven days, in `%APPDATA%\AIUsageMonitor\history.json`
+- The last reading, in `last-usage.json` next to it, so the next start has something to show before the first answer
 
 What it does **not** do:
 
@@ -470,7 +471,7 @@ The monitor:
 4. Keeps the widget aligned with the selected taskbar and tray area
 5. Refreshes periodically in the background
 
-If the newer usage endpoint is unavailable, it can fall back to reading the rate-limit headers returned by Claude's Messages API. That takes a one-token model request, so it is not done when the endpoint merely asks to slow down (status 429): the last reading stays on screen, the endpoint is left alone for at least a minute, and the panel's **Updated** time is that of the oldest reading shown.
+If the newer usage endpoint is unavailable, it can fall back to reading the rate-limit headers returned by Claude's Messages API. That takes a one-token model request, so it is not done when the endpoint merely asks to slow down (status 429): the last reading stays on screen, the endpoint is left alone for at least a minute, and the panel's **Updated** time is that of the oldest reading shown. The last reading is also kept for the next start, without the windows that have reset in the meantime. The very first start has none, and can show `--` for a few minutes if it is told to slow down.
 
 A Claude window that has not started yet has no reset time. It is shown as unused, without a countdown, until you next use Claude: asking for one would take a model request, and start the window.
 

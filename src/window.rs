@@ -24,7 +24,7 @@ use crate::cockpit;
 use crate::alerts::{self, Alert};
 use crate::diagnose;
 use crate::flyout;
-use crate::history::History;
+use crate::history::{self, History};
 use crate::localization::{self, LanguageId, Strings};
 use crate::models::{AppUsageData, UsageData, UsageSection};
 use crate::pace;
@@ -2169,6 +2169,7 @@ pub fn run() {
 
         let is_dark = settings.dark_mode.unwrap_or_else(theme::is_dark_mode);
         let mut embedded = false;
+        let last = history::load_last(&history_account(ProviderId::ClaudeCode));
 
         {
             let mut state = lock_state();
@@ -2195,7 +2196,6 @@ pub fn run() {
                 show_antigravity: settings.show_antigravity,
                 show_scoped_weekly: settings.show_scoped_weekly,
                 pace: pace_settings_from(&settings),
-                data: None,
                 drains: Vec::new(),
                 history: History::load(),
                 limit_alerts: settings.limit_alerts,
@@ -2206,7 +2206,8 @@ pub fn run() {
                 auth_error_paused_polling: false,
                 auth_watch_mode: poller::CredentialWatchMode::ActiveSource,
                 auth_watch_snapshot: Vec::new(),
-                last_poll_ok: false,
+                last_poll_ok: last.is_some(),
+                data: last,
                 update_status: UpdateStatus::Idle,
                 last_update_check_unix: settings.last_update_check_unix,
                 taskbar_index: settings.taskbar_index,
@@ -2223,6 +2224,7 @@ pub fn run() {
                 drag_start_offset: 0,
                 widget_visible: settings.widget_visible,
             });
+            state.as_mut().map(refresh_usage_texts);
         }
 
         // Try to embed in taskbar
@@ -2538,6 +2540,7 @@ fn do_poll(send_hwnd: SendHwnd) {
             let mut scoped_label_changed = false;
             let mut notices = Vec::new();
             let mut history = None;
+            let mut last = None;
             let mut state = lock_state();
             if let Some(s) = state.as_mut() {
                 // Stop fast-poll if reset data is now fresh
@@ -2594,6 +2597,9 @@ fn do_poll(send_hwnd: SendHwnd) {
                 // Last: both read the state as the screen now shows it.
                 notices = limit_notices(s);
                 history = record_history(s);
+                if s.data.iter().flat_map(AppUsageData::iter).any(|entry| !entry.stale) {
+                    last = s.data.clone().map(|data| (history_account(ProviderId::ClaudeCode), data));
+                }
             }
 
             drop(state);
@@ -2602,6 +2608,9 @@ fn do_poll(send_hwnd: SendHwnd) {
             }
             if let Some(history) = history {
                 history.save();
+            }
+            if let Some((account, data)) = last {
+                history::save_last(&account, &data);
             }
             for (kind, icon, title, body) in notices {
                 tray_icon::notify_balloon(hwnd, kind, icon, &title, &body);
