@@ -60,11 +60,14 @@ That is the recommended way: it installs under your own profile, so it never ask
 
 Until the rename in 1.7.0 the package was published as `hadufer.ClaudeCodeUsageMonitor`. If WinGet reports `No package found matching input criteria`, run `winget source update`: your index is older than the package.
 
-Installed it as `hadufer.ClaudeCodeUsageMonitor`? There is nothing to switch: from 1.7.1 on the app keeps itself current whichever id installed it. An older copy cannot update itself (see [Updates](#updates)), so run this once to bring it there:
+Installed it as `hadufer.ClaudeCodeUsageMonitor`? If it already runs 1.7.1 or newer there is nothing to switch: the app keeps itself current whichever id installed it. The old id itself stops at 1.6.0, which cannot update itself (see [Updates](#updates)), so from there quit the app and move to the new one:
 
 ```powershell
-winget upgrade hadufer.ClaudeCodeUsageMonitor
+winget uninstall hadufer.ClaudeCodeUsageMonitor
+winget install hadufer.AIUsageMonitor
 ```
+
+Your settings and your `Start with Windows` choice carry over the first time you start it.
 
 If you would rather not use WinGet, download **`ai-usage-monitor-setup.exe`** from the [Releases](https://github.com/hadufer/ai-usage-monitor/releases) page and run it. It gives you the same per-user install: a Start Menu entry, an uninstaller in Add/Remove Programs, and optionally the command on your `PATH`. Or take `ai-usage-monitor.exe` from the same page, which runs on its own with nothing installed.
 
