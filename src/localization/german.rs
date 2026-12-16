@@ -51,6 +51,7 @@ pub(super) const STRINGS: Strings = Strings {
     pace_colors: "Farbe nach Verbrauchstempo",
     scoped_weekly_row: "Wochenzeile pro Modell",
     detailed_time: "Detaillierte Zeit (Stunden und Minuten)",
+    show_remaining: "Verbleibende Nutzung anzeigen",
     auto_install_updates: "Updates automatisch installieren",
     usage_title: "Nutzung",
     updated_at: "Aktualisiert {time}",

@@ -51,6 +51,7 @@ pub(super) const STRINGS: Strings = Strings {
     pace_colors: "속도에 따라 색상 지정",
     scoped_weekly_row: "모델별 주간 행",
     detailed_time: "상세 시간 (시간 및 분)",
+    show_remaining: "남은 사용량 표시",
     auto_install_updates: "업데이트 자동 설치",
     usage_title: "사용량",
     updated_at: "{time} 업데이트됨",

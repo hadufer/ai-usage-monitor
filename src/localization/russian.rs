@@ -51,6 +51,7 @@ pub(super) const STRINGS: Strings = Strings {
     pace_colors: "Цвет по темпу расхода",
     scoped_weekly_row: "Недельная строка по модели",
     detailed_time: "Подробное время (часы и минуты)",
+    show_remaining: "Показывать остаток",
     auto_install_updates: "Устанавливать обновления автоматически",
     usage_title: "Использование",
     updated_at: "Обновлено {time}",

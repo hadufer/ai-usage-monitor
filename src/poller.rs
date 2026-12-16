@@ -1735,9 +1735,14 @@ fn is_leap(y: u64) -> bool {
 }
 
 /// Format a usage section as "X% · Yh" style text, or "X% · Yh Zm" when the
-/// countdown is set to be detailed.
-pub fn format_line(section: &UsageSection, strings: Strings, detailed: bool) -> String {
-    let pct = format!("{:.0}%", section.percentage);
+/// countdown is set to be detailed. X is what is left when `remaining` is set.
+pub fn format_line(
+    section: &UsageSection,
+    strings: Strings,
+    detailed: bool,
+    remaining: bool,
+) -> String {
+    let pct = format!("{:.0}%", section.shown_percentage(remaining));
     let cd = format_countdown(section.resets_at, strings, detailed);
     if cd.is_empty() {
         pct

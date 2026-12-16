@@ -51,6 +51,7 @@ pub(super) const STRINGS: Strings = Strings {
     pace_colors: "Cor pelo ritmo",
     scoped_weekly_row: "Linha semanal por modelo",
     detailed_time: "Tempo detalhado (horas e minutos)",
+    show_remaining: "Mostrar uso restante",
     auto_install_updates: "Instalar atualizações automaticamente",
     usage_title: "Uso",
     updated_at: "Atualizado {time}",

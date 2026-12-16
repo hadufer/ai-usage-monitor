@@ -152,7 +152,7 @@ components:
 
 **Creative North Star: "The Glass Cockpit"**
 
-The monitor is drawn as one instrument panel in the manner of an EICAS engine display: a black glass plate set into the taskbar (a pale plate when the taskbar is light), with an engine tape for every usage window. The fill shows what has been spent. A magenta bug shows where the clock says you should be. The gap between the two is the pace, so the reading is geometric: fill divided by bug is the pace, exactly, because the bug sits at the same clamped elapsed fraction that `pace.rs` divides by (`pace::elapsed_fraction`, floor `DEFAULT_MIN_ELAPSED_FRACTION` = 0.1). The direction contract lives in the opening comment of `src/cockpit.rs`, and the confirmed brief in `.impeccable/shape-brief-glass-cockpit.md`.
+The monitor is drawn as one instrument panel in the manner of an EICAS engine display: a black glass plate set into the taskbar (a pale plate when the taskbar is light), with an engine tape for every usage window. The fill shows what has been spent, or what is left when `show_remaining` is on; fill and bug then both flip (1 − x), and the bands stay the same. A magenta bug shows where the clock says you should be. The gap between the two is the pace, so the reading is geometric: fill divided by bug is the pace, exactly, because the bug sits at the same clamped elapsed fraction that `pace.rs` divides by (`pace::elapsed_fraction`, floor `DEFAULT_MIN_ELAPSED_FRACTION` = 0.1). The direction contract lives in the opening comment of `src/cockpit.rs`, and the confirmed brief in `.impeccable/shape-brief-glass-cockpit.md`.
 
 The panel is dense and quiet. It sets out to replace the category's usual kit (a text label, a segmented progress bar, a row of percentages) with instrument marks: boxed tabular readouts, one-pixel frames, quarter ticks cut through the tape, and a single pointer. Colour means pace and nothing else. Green, amber and brick red are the three bands. Magenta is the bug. Every other state is said with a mark or a word. Hierarchy in the widget comes from weight, frame and reversal, never from a second type size. The whole system is drawn by one GDI+ painter (`cockpit::Painter`) into per-pixel-alpha bitmaps, so the widget, the click-open flyout and the tray badges are the same instrument at three sizes.
 
@@ -252,7 +252,7 @@ All geometry is in logical pixels, rounded to device pixels by `px(k, v)`. A hai
 ### Named Rules
 **The One Scale Rule.** Every tape is one 0–100 scale with quarter ticks. On the widget tape, 1 px cuts in the plate colour at 25, 50 and 75 run through track and fill alike. On the flyout's vertical tape, ticks sit 2 px left of the tape: long (7 px) at 0, 50 and 100, short (5 px) at 25 and 75, in the Readout Frame colour.
 
-**The Sliver Rule.** Any positive use shows at least one pixel of fill (`filled_width`). A sliver of use is never drawn as nothing.
+**The Sliver Rule.** Any positive use shows at least one pixel of fill (`filled_width`). A sliver of use is never drawn as nothing. With `show_remaining` on, an exhausted window keeps 5% of fill in its band colour (`fraction_left`), so it never looks unreported.
 
 ## Elevation & Depth
 

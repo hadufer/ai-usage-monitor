@@ -219,6 +219,7 @@ const IDM_PACE_COLORS: u16 = 32;
 const IDM_SCOPED_WEEKLY_ROW: u16 = 33;
 const IDM_AUTO_INSTALL_UPDATES: u16 = 34;
 const IDM_DETAILED_TIME: u16 = 35;
+const IDM_SHOW_REMAINING: u16 = 36;
 const IDM_THEME_SYSTEM: u16 = 80;
 const IDM_THEME_DARK: u16 = 81;
 const IDM_THEME_LIGHT: u16 = 82;
@@ -265,6 +266,14 @@ static DETAILED_TIME: AtomicBool = AtomicBool::new(false);
 
 fn detailed_time() -> bool {
     DETAILED_TIME.load(Ordering::Relaxed)
+}
+
+/// Show what is left of each window instead of what was spent. Ambient for the
+/// same reason as `DETAILED_TIME`.
+static SHOW_REMAINING: AtomicBool = AtomicBool::new(false);
+
+fn show_remaining() -> bool {
+    SHOW_REMAINING.load(Ordering::Relaxed)
 }
 
 /// Scale a base pixel value (designed at 96 DPI) to the current DPI.
@@ -592,6 +601,8 @@ struct SettingsFile {
     /// Off by default: the compact rounded countdown is the narrower widget.
     #[serde(default)]
     detailed_time: bool,
+    #[serde(default)]
+    show_remaining: bool,
     #[serde(default = "default_true")]
     auto_install_updates: bool,
     #[serde(default = "default_update_check_interval_hours")]
@@ -660,6 +671,7 @@ impl Default for SettingsFile {
             unreadable: false,
             pace_colors: true,
             detailed_time: false,
+            show_remaining: false,
             auto_install_updates: true,
             update_check_interval_hours: default_update_check_interval_hours(),
             pace_on_track: default_pace_on_track(),
@@ -815,6 +827,7 @@ fn save_state_settings() {
         settings.update_check_interval_hours = s.update_check_interval_hours;
     }
     settings.detailed_time = detailed_time();
+    settings.show_remaining = show_remaining();
     save_settings(&settings);
 }
 
@@ -1199,7 +1212,7 @@ fn format_section(section: &UsageSection, strings: Strings, detailed: bool) -> S
     if section.resets_at.is_none() && section.percentage == 0.0 {
         "--".to_string()
     } else {
-        poller::format_line(section, strings, detailed)
+        poller::format_line(section, strings, detailed, show_remaining())
     }
 }
 
@@ -1219,7 +1232,8 @@ fn refresh_usage_texts(state: &mut AppState) {
         state.weekly_text = format_section(&claude_code.weekly, strings, detailed);
         match claude_code.scoped.as_ref() {
             Some(scoped) => {
-                state.scoped_text = poller::format_line(&scoped.section, strings, detailed);
+                state.scoped_text =
+                    poller::format_line(&scoped.section, strings, detailed, show_remaining());
                 state.scoped_label = scoped.label.clone();
             }
             None => {
@@ -1314,6 +1328,12 @@ fn shown_usage(state: &AppState, provider: ProviderId) -> Option<&UsageData> {
     state.data.as_ref().and_then(|data| data.get(provider))
 }
 
+/// What is left, as a tape draws it. Never quite empty: the 7-day hairline has
+/// no readout beside it, and an exhausted window must not look unreported.
+fn fraction_left(spent: f64) -> f64 {
+    (1.0 - spent).max(0.05)
+}
+
 fn gauge_for(
     state: &AppState,
     provider: ProviderId,
@@ -1337,10 +1357,16 @@ fn gauge_for(
             fraction = drain.from + (fraction - drain.from) * eased;
         }
     }
+    let mut bug = pace::elapsed_fraction(section, window, now, &state.pace);
+    if show_remaining() {
+        // The bug flips with the fill: both then count down to the reset.
+        fraction = fraction_left(fraction);
+        bug = bug.map(|bug| 1.0 - bug);
+    }
     cockpit::Gauge {
         fraction: Some(fraction),
         band: pace::band(pace::pace(section, window, now, &state.pace), &state.pace),
-        bug: pace::elapsed_fraction(section, window, now, &state.pace),
+        bug,
     }
 }
 
@@ -1356,7 +1382,10 @@ fn readout_for(
             let pace = pace::pace(section, window, now, &state.pace);
             (
                 cockpit::Readout {
-                    text: format!("{:.0}", section.percentage.clamp(0.0, 999.0)),
+                    text: format!(
+                        "{:.0}",
+                        section.shown_percentage(show_remaining()).clamp(0.0, 999.0)
+                    ),
                     band: pace::band(pace, &state.pace),
                     hot: false,
                 },
@@ -2043,6 +2072,7 @@ pub fn run() {
         let settings = load_settings();
         // Before the first width is computed below, since it depends on this.
         DETAILED_TIME.store(settings.detailed_time, Ordering::Relaxed);
+        SHOW_REMAINING.store(settings.show_remaining, Ordering::Relaxed);
         let language_override = settings.language.as_deref().and_then(LanguageId::from_code);
         let language = localization::resolve_language(language_override);
 
@@ -3342,6 +3372,14 @@ unsafe extern "system" fn wnd_proc(
                     render_layered();
                     schedule_countdown_timer();
                 }
+                IDM_SHOW_REMAINING => {
+                    SHOW_REMAINING.store(!show_remaining(), Ordering::Relaxed);
+                    save_state_settings();
+                    // The tray tooltips print the stored texts.
+                    update_display();
+                    render_layered();
+                    sync_tray_icons(hwnd);
+                }
                 IDM_PACE_COLORS | IDM_SCOPED_WEEKLY_ROW => {
                     {
                         let mut state = lock_state();
@@ -3652,6 +3690,19 @@ pub(crate) fn show_context_menu(hwnd: HWND) {
             PCWSTR::from_raw(detailed_time_str.as_ptr()),
         );
 
+        let show_remaining_str = native_interop::wide_str(strings.show_remaining);
+        let show_remaining_flags = if show_remaining() {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            settings_menu,
+            show_remaining_flags,
+            IDM_SHOW_REMAINING as usize,
+            PCWSTR::from_raw(show_remaining_str.as_ptr()),
+        );
+
         let auto_updates_str = native_interop::wide_str(strings.auto_install_updates);
         let auto_updates_flags = if auto_install_updates {
             MF_CHECKED
@@ -3924,6 +3975,12 @@ mod tests {
         .expect("unknown keys must not stop the file from being read");
 
         assert!(settings.show_codex);
+    }
+
+    #[test]
+    fn an_exhausted_window_keeps_a_sliver_of_tape() {
+        assert_eq!(fraction_left(0.25), 0.75);
+        assert!(fraction_left(1.0) > 0.0);
     }
 
     #[test]

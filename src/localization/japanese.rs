@@ -51,6 +51,7 @@ pub(super) const STRINGS: Strings = Strings {
     pace_colors: "ペースで色分け",
     scoped_weekly_row: "モデル別の週間行",
     detailed_time: "詳細な残り時間 (時間と分)",
+    show_remaining: "残りの使用量を表示",
     auto_install_updates: "更新を自動的にインストール",
     usage_title: "使用量",
     updated_at: "{time} に更新",

@@ -17,6 +17,7 @@ It sits in your taskbar and shows how much of your Claude Code, Codex, and/or An
 - With a single provider, one row per window instead: **5h**, **7d**, and the **per-model weekly limit**, labelled with whatever model the API reports it against
 - A magenta marker on every tape showing **where the clock says you should be**: when the fill runs past it you are burning ahead of the window
 - Tapes coloured by **consumption pace** instead of raw percentage, so 40% used with four hours left reads differently from 40% used with twenty minutes left
+- Shows what you have **used**, or what you have **left** if you tick **Settings > Show remaining usage**
 - Click the widget for the **usage panel**: every limit of every provider, its **exact reset time** in your Windows regional format, and a warning when the limit would land before the reset at the current rate
 - The widget stays on one screen: it does not wander to another monitor when the session is locked or reattached over RDP
 - Optional Codex usage bars alongside Claude Code
@@ -196,6 +197,10 @@ the window that has gone by, with the same floor on elapsed time, so the fill
 divided by the marker is the pace. Fill short of the marker is green, level with
 it amber, well past it red.
 
+With **Show remaining usage** ticked, the fill is what is left and the marker the
+time left, so it reads the other way round: fill short of the marker means you are
+burning ahead of the window. The colours do not change.
+
 Turn the colouring off from the right-click **Settings** menu to get plain,
 uncoloured tapes; the marker stays, since the time it shows is still true. Note that pace answers "am I burning too fast for
 the time left", not "am I nearly out": near the end of a window pace converges on
@@ -234,6 +239,7 @@ are file-only, because a Windows context menu is a poor place to type a hex code
 | `pace_colors` | `true` | Colour by pace instead of raw percentage |
 | `show_scoped_weekly` | `true` | Show the per-model weekly tape |
 | `detailed_time` | `false` | Show hours *and* minutes (`3h59m`) instead of the nearest hour (`4h`). Widens the widget. Also in the **Settings** menu |
+| `show_remaining` | `false` | Show what is left of each window instead of what was used, in the widget, the panel and the tray. Also in the **Settings** menu |
 | `pace_on_track` | `85` | Below this pace, the tape is green |
 | `pace_at_risk` | `115` | Below this, amber; at or above, red |
 | `pace_min_elapsed_fraction` | `0.1` | Floor on elapsed time, as a fraction of the window |

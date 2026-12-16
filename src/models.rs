@@ -7,6 +7,18 @@ pub struct UsageSection {
     pub resets_at: Option<SystemTime>,
 }
 
+impl UsageSection {
+    /// The figure to print: what was spent, or what is left of it. Never below
+    /// zero, since a provider can report more than 100% spent.
+    pub fn shown_percentage(&self, remaining: bool) -> f64 {
+        if remaining {
+            (100.0 - self.percentage).max(0.0)
+        } else {
+            self.percentage
+        }
+    }
+}
+
 /// A weekly limit that applies to one model rather than the whole plan. The
 /// label is whatever the API calls the model, so a rename follows through.
 #[derive(Clone, Debug)]
@@ -58,5 +70,21 @@ impl AppUsageData {
 
     pub fn iter(&self) -> impl Iterator<Item = &ProviderUsage> {
         self.entries.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shown_percentage_is_spent_or_left() {
+        let at = |percentage| UsageSection {
+            percentage,
+            resets_at: None,
+        };
+        assert_eq!(at(62.0).shown_percentage(false), 62.0);
+        assert_eq!(at(62.0).shown_percentage(true), 38.0);
+        assert_eq!(at(104.0).shown_percentage(true), 0.0, "overspent is nothing left");
     }
 }

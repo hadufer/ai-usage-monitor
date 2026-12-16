@@ -1,7 +1,8 @@
 //! Glass Cockpit: the widget, the flyout and the tray badges, drawn as one
 //! instrument panel.
 //!
-//! THESIS: every usage window is an engine tape. The fill is what was spent, a
+//! THESIS: every usage window is an engine tape. The fill is what was spent (or
+//! what is left, when the user asks for that; the bug then flips with it), a
 //! magenta bug is where the clock says you should be, and the gap between them
 //! is the pace. Refuses the category's label, progress bar and percentage row.
 //! OWN-WORLD: a black glass plate (a pale plate in day mode), Bahnschrift

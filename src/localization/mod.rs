@@ -171,6 +171,7 @@ pub struct Strings {
     pub pace_colors: &'static str,
     pub scoped_weekly_row: &'static str,
     pub detailed_time: &'static str,
+    pub show_remaining: &'static str,
     pub auto_install_updates: &'static str,
     pub token_expired_title: &'static str,
     pub token_expired_body: &'static str,

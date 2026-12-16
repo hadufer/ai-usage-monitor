@@ -51,6 +51,7 @@ pub(super) const STRINGS: Strings = Strings {
     pace_colors: "依消耗速度著色",
     scoped_weekly_row: "各模型週用量列",
     detailed_time: "詳細時間 (時與分)",
+    show_remaining: "顯示剩餘用量",
     auto_install_updates: "自動安裝更新",
     usage_title: "用量",
     updated_at: "更新於 {time}",
