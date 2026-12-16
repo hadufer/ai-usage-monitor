@@ -56,7 +56,7 @@ winget install hadufer.AIUsageMonitor
 
 That is the recommended way: it installs under your own profile, so it never asks for administrator rights. WinGet only does the first install: from then on the app keeps itself current from this repository's releases, like every other copy (see [Updates](#updates)).
 
-The package is new under this name: until the rename in 1.7.0 it was published as `hadufer.ClaudeCodeUsageMonitor`, and `hadufer.AIUsageMonitor` is still waiting for review in winget-pkgs ([#444088](https://github.com/microsoft/winget-pkgs/pull/444088)). Until it is published, WinGet reports `No package found matching input criteria`: take the installer below instead. If it still says so once the package is out, run `winget source update` — your index is older than the package.
+Until the rename in 1.7.0 the package was published as `hadufer.ClaudeCodeUsageMonitor`. If WinGet reports `No package found matching input criteria`, run `winget source update`: your index is older than the package.
 
 Installed it as `hadufer.ClaudeCodeUsageMonitor`? There is nothing to switch: from 1.7.1 on the app keeps itself current whichever id installed it. An older copy cannot update itself (see [Updates](#updates)), so run this once to bring it there:
 
